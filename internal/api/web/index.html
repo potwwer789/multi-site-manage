@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>多網站管理後台 | Go + Firestore + Ably</title>
+  <script src="https://cdn.ably.com/lib/ably.min-2.js"></script>
+  <style>
+    :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--text); padding:24px; }
+    .container { max-width:1100px; margin:0 auto; display:grid; gap:20px; }
+    header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:18px; }
+    .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+    input, button, select { padding:8px 12px; border-radius:8px; border:1px solid var(--border); background:#0f172a; color:var(--text); }
+    button { background:var(--accent); color:#0f172a; font-weight:600; border:none; cursor:pointer; }
+    button.secondary { background:#334155; color:var(--text); }
+    button.danger { background:var(--err); color:#fff; }
+    table { width:100%; border-collapse:collapse; margin-top:12px; }
+    th, td { text-align:left; padding:10px; border-bottom:1px solid var(--border); font-size:14px; }
+    .badge { padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; }
+    .online { background:rgba(34,197,94,.2); color:var(--ok); }
+    .offline { background:rgba(148,163,184,.2); color:var(--muted); }
+    .maintenance { background:rgba(245,158,11,.2); color:var(--warn); }
+    pre { background:#020617; padding:12px; border-radius:8px; overflow:auto; max-height:220px; font-size:12px; }
+  </style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div>
+      <h2 style="margin:0">多網站控制中心</h2>
+      <small style="color:var(--muted)" id="healthInfo">正在檢查後端狀態...</small>
+    </div>
+    <div class="row">
+      <input id="adminToken" type="password" placeholder="Admin Token" value="dev-admin-secret-change-me" />
+      <button onclick="connectAll()">連線並載入</button>
+    </div>
+  </header>
+
+  <div class="card">
+    <h3 style="margin-top:0">新增管理網站</h3>
+    <div class="row">
+      <input id="siteName" placeholder="網站名稱 (例如: 官網)" />
+      <input id="siteDomain" placeholder="網域 (例如: example.com)" />
+      <input id="siteDesc" placeholder="備註 (選填)" style="flex:1" />
+      <button onclick="createSite()">建立網站</button>
+    </div>
+    <div id="newKeyBox" style="margin-top:10px;color:var(--warn);font-size:13px;"></div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <h3 style="margin:0">網站清單</h3>
+      <div class="row">
+        <input id="broadcastAction" placeholder="全域廣播指令 (例如: purge_cache)" />
+        <button class="secondary" onclick="sendBroadcast()">廣播給全部網站</button>
+      </div>
+    </div>
+    <table>
+      <thead>
+        <tr><th>名稱</th><th>網域</th><th>狀態</th><th>啟用</th><th>API Key</th><th>操作</th></tr>
+      </thead>
+      <tbody id="sitesBody"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h3 style="margin-top:0">Ably 即時事件日誌 (<span id="ablyStatus">未連線</span>)</h3>
+    <pre id="eventLog"></pre>
+  </div>
+</div>
+
+<script>
+const api = (path, opts = {}) => {
+  const token = document.getElementById('adminToken').value;
+  return fetch(path, {
+    ...opts,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Admin-Token': token,
+      ...(opts.headers || {})
+    }
+  });
+};
+
+function logEvent(msg) {
+  const el = document.getElementById('eventLog');
+  el.textContent = `[${new Date().toLocaleTimeString()}] ${msg}\n` + el.textContent;
+}
+
+async function loadHealth() {
+  const res = await fetch('/healthz');
+  const h = await res.json();
+  document.getElementById('healthInfo').textContent =
+    `Storage: ${h.storage_driver} | Ably: ${h.ably_enabled ? '已啟用' : '未設定 ABLY_API_KEY (本機記錄模式)'}`;
+  return h;
+}
+
+async function loadSites() {
+  const res = await api('/api/v1/sites');
+  if (!res.ok) { logEvent('載入失敗: ' + await res.text()); return; }
+  const data = await res.json();
+  const tbody = document.getElementById('sitesBody');
+  tbody.innerHTML = '';
+  for (const s of data.sites || []) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td><strong>${s.name}</strong><br><small style="color:var(--muted)">${s.id}</small></td>
+      <td>${s.domain}</td>
+      <td><span class="badge ${s.status}">${s.status}</span></td>
+      <td>${s.enabled ? '✅' : '⛔'}</td>
+      <td><code>${s.api_key || ''}</code></td>
+      <td class="row">
+        <button class="secondary" onclick="sendCmd('${s.id}')">推播指令</button>
+        <button class="secondary" onclick="toggleSite('${s.id}', ${!s.enabled})">${s.enabled ? '停用' : '啟用'}</button>
+        <button class="danger" onclick="deleteSite('${s.id}')">刪除</button>
+      </td>`;
+    tbody.appendChild(tr);
+  }
+}
+
+async function createSite() {
+  const name = document.getElementById('siteName').value.trim();
+  const domain = document.getElementById('siteDomain').value.trim();
+  const description = document.getElementById('siteDesc').value.trim();
+  const res = await api('/api/v1/sites', {
+    method: 'POST',
+    body: JSON.stringify({ name, domain, description, settings: { maintenance_mode: false } })
+  });
+  const data = await res.json();
+  if (!res.ok) { alert(data.error || '建立失敗'); return; }
+  document.getElementById('newKeyBox').textContent =
+    `✅ 已建立 ${data.name}！請妥善保存 Site API Key（僅顯示一次）： ${data.api_key}`;
+  await loadSites();
+}
+
+async function sendCmd(id) {
+  const action = prompt('輸入要推播的指令名稱 (例如: reload_config, purge_cache):', 'reload_config');
+  if (!action) return;
+  const res = await api(`/api/v1/sites/${id}/commands`, {
+    method: 'POST',
+    body: JSON.stringify({ action, payload: { requested_by: 'admin-ui' } })
+  });
+  logEvent(`已推播指令 ${action} 給 ${id} -> HTTP ${res.status}`);
+}
+
+async function sendBroadcast() {
+  const action = document.getElementById('broadcastAction').value.trim();
+  if (!action) return;
+  const res = await api('/api/v1/sites/broadcast', {
+    method: 'POST',
+    body: JSON.stringify({ action, payload: { source: 'admin-ui' } })
+  });
+  logEvent(`全域廣播 ${action} -> HTTP ${res.status}`);
+}
+
+async function toggleSite(id, enabled) {
+  await api(`/api/v1/sites/${id}`, { method: 'PUT', body: JSON.stringify({ enabled }) });
+  await loadSites();
+}
+
+async function deleteSite(id) {
+  if (!confirm('確定要刪除此網站？')) return;
+  await api(`/api/v1/sites/${id}`, { method: 'DELETE' });
+  await loadSites();
+}
+
+let ablyClient = null;
+async function connectAbly() {
+  const h = await loadHealth();
+  if (!h.ably_enabled || typeof Ably === 'undefined') {
+    document.getElementById('ablyStatus').textContent = '離線模式';
+    return;
+  }
+  if (ablyClient) ablyClient.close();
+  ablyClient = new Ably.Realtime({
+    authCallback: async (_, cb) => {
+      try {
+        const res = await api('/api/v1/ably/token');
+        const tr = await res.json();
+        cb(null, tr);
+      } catch (e) { cb(e, null); }
+    }
+  });
+  ablyClient.connection.on('connected', () => {
+    document.getElementById('ablyStatus').textContent = '已連線 (Ably)';
+    logEvent('Ably 即時通道連線成功');
+  });
+  ablyClient.channels.get('admin:events').subscribe((msg) => {
+    logEvent(`[admin:events] ${msg.name}: ${JSON.stringify(msg.data)}`);
+    loadSites();
+  });
+}
+
+async function connectAll() {
+  await loadHealth();
+  await loadSites();
+  await connectAbly();
+}
+
+connectAll();
+</script>
+</body>
+</html>
